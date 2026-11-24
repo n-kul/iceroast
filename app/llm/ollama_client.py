@@ -36,18 +36,39 @@ class OllamaClient:
             for model in response.json().get("models", [])
         ]
 
+    def warm_model(self):
+        """Load the configured model and keep it resident in memory."""
+
+        response = requests.post(
+            f"{self.base_url}/api/generate",
+            json={
+                "model": self.model,
+                "prompt": "",
+                "stream": False,
+                "keep_alive": -1,
+                "think": False,
+            },
+            timeout=self.timeout
+        )
+
+        response.raise_for_status()
+        return response.json()
+
     def chat_stream(self, messages, temperature=0.4):
         payload = {
             "model": self.model,
             "messages": messages,
             "think": False,
             "stream": True,
-            "keep_alive": "30m",
+            "keep_alive": -1,
             "options": {
                 "temperature": temperature,
                 "num_ctx": 4096
             }
         }
+        print("[OLLAMA DEBUG] Model:", self.model)
+        print("[OLLAMA DEBUG] Last user message:", messages[-1]["content"])
+        print("[OLLAMA DEBUG] Message count:", len(messages))
 
         with requests.post(
             f"{self.base_url}/api/chat",
@@ -73,4 +94,14 @@ class OllamaClient:
                     yield content
 
                 if data.get("done", False):
+                    print("\n[OLLAMA DEBUG]")
+                    print("Done reason:", data.get("done_reason"))
+                    print("Generated tokens:", data.get("eval_count"))
+                    print("Total response characters:", len(
+                        "".join(
+                            msg.get("content", "")
+                            for msg in messages
+                            if msg.get("role") == "user"
+                        )
+                    ))
                     break

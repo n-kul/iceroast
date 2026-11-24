@@ -1,4 +1,5 @@
-from PySide6.QtCore import QThread, Signal, Qt
+from PySide6.QtCore import QThread, Signal, Qt, QObject
+import re
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLineEdit, QPushButton, QLabel, QScrollArea,
@@ -9,6 +10,16 @@ from app.llm.ollama_client import OllamaClient
 from app.database.database import Database
 from app.core.system_prompt import SYSTEM_PROMPT
 from app.ui.project_workspace import ProjectWorkspace
+from app.voice.vad_listener import VADListener
+from app.voice.asr_worker import ASRWorker
+from app.voice.segment_aggregator import SegmentAggregator
+from app.voice.tts_worker import TTSWorker
+
+
+class VoiceSignals(QObject):
+    transcript_received = Signal(str)
+    state_changed = Signal(str)
+
 
 class ChatWorker(QThread):
     token_received = Signal(str)
@@ -26,6 +37,11 @@ class ChatWorker(QThread):
             for token in self.client.chat_stream(self.messages):
                 result += token
                 self.token_received.emit(token)
+            print(
+                f"[DEBUG ChatWorker] "
+                f"Characters: {len(result)}, "
+                f"Response: {result!r}"
+            )
             self.completed.emit(result)
         except Exception as error:
             self.failed.emit(str(error))
@@ -85,12 +101,131 @@ class MainWindow(QMainWindow):
         self.worker = None
         self.current_card = None
         self.current_response = ""
+        self.speech_buffer = ""
+
+        # Voice system
+        self.voice_enabled = False
+        self.vad_listener = None
+        self.asr_worker = None
+        self.segment_aggregator = None
+        self.voice_signals = VoiceSignals()
+        self.voice_signals.transcript_received.connect(
+            self.submit_user_message
+        )
+        self.voice_signals.state_changed.connect(
+            self.update_voice_status
+        )
+
+        # Piper text-to-speech worker.
+        self.tts_worker = None
+        self.voice_paused_for_tts = False
 
         self.setWindowTitle("ICEROAST")
         self.resize(1200, 760)
         self.setup_ui()
         self.initialize_conversation()
         self.check_connection()
+        self.initialize_tts()
+    def initialize_tts(self):
+        """Start Piper in the background and keep its voice model loaded."""
+        try:
+            self.tts_worker = TTSWorker()
+            self.tts_worker.state_changed.connect(self.on_tts_state)
+            self.tts_worker.error_occurred.connect(self.on_tts_error)
+            self.tts_worker.response_started.connect(self.pause_voice_for_tts)
+            self.tts_worker.response_finished.connect(self.resume_voice_after_tts)
+            self.tts_worker.start()
+        except Exception as exc:
+            self.tts_worker = None
+            print(f"[ICEROAST TTS] Could not start Piper: {exc}")
+
+    def on_tts_state(self, state):
+        print(f"[ICEROAST TTS] {state}")
+
+    def on_tts_error(self, error):
+        print(f"[ICEROAST TTS] Error: {error}")
+        self.processing.setText(f"TTS error: {error}")
+
+    @staticmethod
+    def prepare_speech_text(text):
+        """Remove common Markdown formatting and code before speaking."""
+        text = re.sub(r"```.*?```", " ", text, flags=re.DOTALL)
+        text = re.sub(r"`([^`]*)`", r"\1", text)
+        text = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1", text)
+        text = re.sub(r"^\s{0,3}#{1,6}\s*", "", text, flags=re.MULTILINE)
+        text = re.sub(r"[*_~]{1,3}", "", text)
+        text = re.sub(r"^\s*[-+*]\s+", "", text, flags=re.MULTILINE)
+        text = re.sub(r"^\s*\d+[.)]\s+", "", text, flags=re.MULTILINE)
+        return re.sub(r"\s+", " ", text).strip()
+
+    def queue_complete_speech_sentences(self, final=False):
+        """Queue complete sentences as soon as they arrive from Ollama."""
+        if not self.tts_worker:
+            self.speech_buffer = ""
+            return
+
+        while True:
+            match = re.search(r"""[.!?]["')\]]*\s+""", self.speech_buffer)
+            if not match:
+                break
+            sentence = self.speech_buffer[:match.end()].strip()
+            self.speech_buffer = self.speech_buffer[match.end():]
+            speech_text = self.prepare_speech_text(sentence)
+            if speech_text:
+                self.tts_worker.speak(speech_text)
+
+        if final and self.speech_buffer.strip():
+            speech_text = self.prepare_speech_text(self.speech_buffer)
+            self.speech_buffer = ""
+            if speech_text:
+                self.tts_worker.speak(speech_text)
+
+    def pause_voice_for_tts(self):
+        """Stop mic capture during playback to prevent the assistant hearing itself."""
+        if not self.voice_enabled or self.voice_paused_for_tts:
+            return
+
+        self.voice_paused_for_tts = True
+
+        if self.vad_listener:
+            self.vad_listener.stop()
+            self.vad_listener = None
+
+        if self.segment_aggregator:
+            self.segment_aggregator.stop()
+            self.segment_aggregator = None
+
+        self.update_voice_status("Paused for speech")
+
+    def resume_voice_after_tts(self):
+        """Restart microphone capture after playback, if voice mode is enabled."""
+        if not self.voice_paused_for_tts:
+            return
+
+        self.voice_paused_for_tts = False
+        if not self.voice_enabled:
+            return
+
+        try:
+            self.segment_aggregator = SegmentAggregator(
+                on_utterance=self.asr_worker.submit,
+                merge_gap=1.2,
+                max_duration=20.0,
+            )
+            self.segment_aggregator.start()
+
+            self.vad_listener = VADListener(
+                on_speech=self.segment_aggregator.submit,
+                on_state=self.on_voice_state,
+                device=1,
+                aggressiveness=2,
+            )
+            self.vad_listener.start()
+            self.update_voice_status("Listening")
+        except Exception as exc:
+            self.update_voice_status("Error")
+            self.processing.setText(f"Voice resume error: {exc}")
+
     def open_project_workspace(self):
         if self.project_window is None:
             self.project_window = ProjectWorkspace()
@@ -98,6 +233,88 @@ class MainWindow(QMainWindow):
         self.project_window.show()
         self.project_window.raise_()
         self.project_window.activateWindow()
+
+
+    def on_voice_transcript(self, result):
+        text = result.get("text", "").strip()
+        if not text:
+            return
+
+        print(f"[ICEROAST Voice] Recognized: {text}")
+        self.voice_signals.transcript_received.emit(text)
+
+    def on_voice_state(self, state):
+        self.voice_signals.state_changed.emit(state)
+
+    def update_voice_status(self, state):
+        self.voice_status.setText(f"VOICE: {state.upper()}")
+
+    def toggle_voice(self, checked):
+        if checked:
+            self.enable_voice()
+        else:
+            self.disable_voice()
+
+    def enable_voice(self):
+        try:
+            # Load Whisper once and keep it resident while voice is disabled.
+            if self.asr_worker is None:
+                self.asr_worker = ASRWorker(
+                    on_transcript=self.on_voice_transcript,
+                    on_state=self.on_voice_state,
+                )
+                self.asr_worker.start()
+
+            self.segment_aggregator = SegmentAggregator(
+                on_utterance=self.asr_worker.submit,
+                merge_gap=1.2,
+                max_duration=20.0,
+            )
+            self.segment_aggregator.start()
+
+            self.vad_listener = VADListener(
+                on_speech=self.segment_aggregator.submit,
+                on_state=self.on_voice_state,
+                device=1,
+                aggressiveness=2,
+            )
+            self.vad_listener.start()
+
+            self.voice_enabled = True
+            self.voice_button.setText("Disable Voice")
+            self.update_voice_status("Starting")
+
+        except Exception as exc:
+            self.voice_enabled = False
+
+            if self.vad_listener:
+                self.vad_listener.stop()
+                self.vad_listener = None
+
+            if self.segment_aggregator:
+                self.segment_aggregator.stop()
+                self.segment_aggregator = None
+
+            self.voice_button.setChecked(False)
+            self.voice_button.setText("Enable Voice")
+            self.update_voice_status("Error")
+            self.processing.setText(f"Voice error: {exc}")
+
+    def disable_voice(self):
+        self.voice_enabled = False
+
+        if self.vad_listener:
+            self.vad_listener.stop()
+            self.vad_listener = None
+
+        if self.segment_aggregator:
+            self.segment_aggregator.stop()
+            self.segment_aggregator = None
+
+        self.voice_button.setText("Enable Voice")
+        self.update_voice_status("Disabled")
+
+
     def setup_ui(self):
         central = QWidget()
         self.setCentralWidget(central)
@@ -127,6 +344,15 @@ class MainWindow(QMainWindow):
         self.projects_button = QPushButton("Engineering Projects")
         self.projects_button.clicked.connect(self.open_project_workspace)
         sidebar_layout.addWidget(self.projects_button)
+
+        self.voice_button = QPushButton("Enable Voice")
+        self.voice_button.setCheckable(True)
+        self.voice_button.clicked.connect(self.toggle_voice)
+        sidebar_layout.addWidget(self.voice_button)
+
+        self.voice_status = QLabel("VOICE: DISABLED")
+        self.voice_status.setObjectName("voiceStatus")
+        sidebar_layout.addWidget(self.voice_status)
         history_label = QLabel("RECENT CONVERSATIONS")
         history_label.setObjectName("historyLabel")
         sidebar_layout.addWidget(history_label)
@@ -220,6 +446,12 @@ class MainWindow(QMainWindow):
             QLabel#processing {
                 color: #e99553;
                 padding-left: 12px;
+            }
+            QLabel#voiceStatus {
+                color: #858b98;
+                font-size: 10px;
+                font-weight: bold;
+                padding: 5px;
             }
             QScrollArea {
                 background: #15171e;
@@ -393,27 +625,37 @@ class MainWindow(QMainWindow):
 
     def check_connection(self):
         if self.client.is_available():
-            self.status.setText("● LOCAL MODEL CONNECTED")
+            self.status.setText("â— LOCAL MODEL CONNECTED")
         else:
-            self.status.setText("● OLLAMA UNAVAILABLE")
+            self.status.setText("â— OLLAMA UNAVAILABLE")
 
     # Message generation
 
     def send_message(self):
         text = self.message_input.text().strip()
+        self.message_input.clear()
+        self.submit_user_message(text)
+
+    def submit_user_message(self, text):
+        text = text.strip()
+
         if not text:
             return
+
         if self.worker and self.worker.isRunning():
             return
+
         if not self.active_conversation_id:
             self.new_conversation()
 
         self.messages.append({"role": "user", "content": text})
         self.db.add_message(self.active_conversation_id, "user", text)
         self.add_message("You", text)
-        self.message_input.clear()
-        self.current_response = ""
 
+        self.current_response = ""
+        self.speech_buffer = ""
+        if self.tts_worker:
+            self.tts_worker.begin_response()
         self.current_card = self.add_message("ICEROAST", "Thinking...")
         self.processing.setText("Generating response...")
         self.set_chat_controls_enabled(False)
@@ -432,11 +674,25 @@ class MainWindow(QMainWindow):
 
     def receive_token(self, token):
         self.current_response += token
+        self.speech_buffer += token
+        self.queue_complete_speech_sentences()
+        print(
+            f"[DEBUG GUI] Received total: "
+            f"{len(self.current_response)} characters"
+        )
         self.current_card.set_content(self.current_response)
         self.scroll_to_bottom()
 
     def response_completed(self, response):
+        print(
+            f"[DEBUG COMPLETED] "
+            f"Characters: {len(response)}, "
+            f"Response: {response!r}"
+        )
         self.current_card.set_content(response, markdown=True)
+        self.queue_complete_speech_sentences(final=True)
+        if self.tts_worker:
+            self.tts_worker.end_response()
         self.messages.append({"role": "assistant", "content": response})
         self.db.add_message(
             self.active_conversation_id,
@@ -447,6 +703,9 @@ class MainWindow(QMainWindow):
 
     def response_failed(self, error):
         self.current_card.set_content(f"Error: {error}")
+        self.speech_buffer = ""
+        if self.tts_worker:
+            self.tts_worker.end_response()
         self.finish_generation()
 
     def finish_generation(self):
@@ -457,6 +716,12 @@ class MainWindow(QMainWindow):
         self.refresh_history()
 
     def closeEvent(self, event):
+        if self.voice_enabled:
+            self.disable_voice()
         if self.worker and self.worker.isRunning():
             self.worker.wait(3000)
+        if self.tts_worker:
+            self.tts_worker.shutdown()
+        if self.asr_worker and self.asr_worker.isRunning():
+            self.asr_worker.stop()
         event.accept()
